@@ -1,0 +1,79 @@
+name: Minecraft Server
+on:
+  workflow_dispatch:
+
+jobs:
+  run-server:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Install Utilities
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full jq curl
+
+      - name: Restore Data from Catbox
+        run: |
+          if [ -f "catbox_links.txt" ]; then
+            echo "Restoring existing world data..."
+            mkdir -p mc_data
+            while read -r url; do
+              curl -L "$url" -o "part_$(basename $url)"
+            done < catbox_links.txt
+            cat part_* > backup.7z
+            7z x backup.7z -omc_data/
+            rm part_* backup.7z
+          else
+            mkdir -p mc_data
+          fi
+
+      - name: Run Playit Agent & Minecraft
+        env:
+          # Use the secret you provided (or move it to GitHub Secrets for safety)
+          PLAYIT_SECRET: ${{ secrets.PLAYIT_SECRET }} 
+        run: |
+          # 1. Start Playit Agent (Using the Docker image you provided)
+          # We remove --rm and -it for non-interactive background run
+          docker run -d \
+            --net=host \
+            -e SECRET_KEY="$PLAYIT_SECRET" \
+            --name playit-agent \
+            ghcr.io/playit-cloud/playit-agent:0.17
+          
+          # 2. Start Minecraft Server
+          # Note: Bedrock uses 19132 UDP
+          docker run -d \
+            -e EULA=TRUE \
+            -e GAMEMODE=survival \
+            -p 19132:19132/udp \
+            -v $(pwd)/mc_data:/data \
+            --name mc-bedrock \
+            itzg/minecraft-bedrock-server
+          
+          echo "Services started. Check Playit.gg dashboard for your stable IP."
+
+          # 3. Persistence Loop (5 hours)
+          for i in {1..10}; do
+            sleep 1800
+            echo "Saving and Uploading..."
+            
+            docker stop mc-bedrock
+            7z a -v190m backup.7z ./mc_data/*
+            
+            > new_links.txt
+            for file in backup.7z.*; do
+              LINK=$(curl -F "reqtype=fileupload" -F "fileToUpload=@$file" https://catbox.moe/user/api.php)
+              echo "$LINK" >> new_links.txt
+            done
+            
+            mv new_links.txt catbox_links.txt
+            git config --global user.name "MC Backup Bot"
+            git config --global user.email "actions@github.com"
+            git add catbox_links.txt
+            git commit -m "Update world backup [skip ci]" || echo "No changes"
+            git push
+            
+            rm backup.7z.*
+            docker start mc-bedrock
+          done
+          
